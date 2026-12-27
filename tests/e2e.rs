@@ -7775,6 +7775,56 @@ fn an_agents_worktree_is_merged_as_one_commit_and_goes_with_its_terminal() {
 }
 
 #[test]
+fn a_worktree_goes_with_its_terminal_though_an_earlier_run_had_turns_there() {
+    let s = Server::start("");
+    let repo = s.repo("app");
+    let start = || {
+        first_field(&s.ok(&[
+            "run",
+            "--bg",
+            "--name",
+            "agent",
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--worktree",
+            "--",
+            "sh",
+            FAKE,
+        ]))
+    };
+    let wt = s.dir.join("app.worktrees/agent");
+    let first = start();
+    s.eventually("the agent's start", Duration::from_secs(10), || {
+        let t = s.get(&first);
+        (t["summary"] != "idle").then(|| t.to_string())
+    });
+    s.ok(&[
+        "send",
+        &first,
+        "add the parser",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    s.settled_turn(&first, 1);
+    s.ok(&["undo", &first, "1"]);
+    // Of that run only its turn is left, which `ls` lists with --all alone.
+    s.restart();
+    let all: Vec<Value> = serde_json::from_str(&s.ok(&["ls", "--json", "--all"])).unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0]["restored"], json!(true));
+    // The next one works in the same worktree, and has it to itself.
+    let again = start();
+    assert_eq!(
+        s.get(&again)["cwd"],
+        json!(std::fs::canonicalize(&wt).unwrap().display().to_string())
+    );
+    let rm = s.ok(&["rm", "--force", &again]);
+    assert!(rm.contains("removed"), "{rm}");
+    assert!(!wt.exists(), "{rm}");
+}
+
+#[test]
 fn a_crashed_server_leaves_each_screen_and_its_scrollback_for_the_next() {
     let s = Server::start("");
     // Most of it scrolled off a 24-row screen, then nothing more: a program that has
@@ -11868,6 +11918,18 @@ impl Own {
     /// One of Claude Code's events, through a script of the plugin's: what the script
     /// answers, or null.
     fn hook(&self, s: &Server, script: &str, event: &str, more: Value) -> Value {
+        self.hook_in("cli", s, script, event, more)
+    }
+
+    /// The same, of a Claude Code that was started by `entrypoint`.
+    fn hook_in(
+        &self,
+        entrypoint: &str,
+        s: &Server,
+        script: &str,
+        event: &str,
+        more: Value,
+    ) -> Value {
         let mut e = json!({
             "hook_event_name": event, "cwd": self.cwd, "transcript_path": self.log,
         });
@@ -11877,6 +11939,7 @@ impl Own {
         let mut hook = s.cmd_of("sh");
         hook.arg(plugin(script))
             .env("CLAUDE_PID", self.pid().to_string())
+            .env("CLAUDE_CODE_ENTRYPOINT", entrypoint)
             .env("ONLY_THE_HOOK_HAS_THIS", "1");
         let said = fed(&mut hook, &e.to_string());
         match said.trim() {
@@ -12270,6 +12333,14 @@ fn the_claude_code_plugin_has_turns_recorded_answers_its_commands_and_tells_of_a
     let nothing = prompt("/odnu:undo", "p4");
     let reason = nothing["reason"].as_str().unwrap();
     assert!(reason.contains("nothing to undo"), "{reason}");
+    // An app that runs Claude Code draws the answer as Markdown.
+    let more = json!({"prompt": "/odnu:turns"});
+    let answer = agent.hook_in("t3-code", &s, "event.sh", "UserPromptSubmit", more);
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(":  \n  1  \"Tidy up\": `README.md`, +0 -1, undone  \n"),
+        "{reason}"
+    );
     assert_eq!(s.turns(&[id]).len(), 1);
     // It hears of the undo with its next prompt.
     let answer = prompt("Go on", "p5");
